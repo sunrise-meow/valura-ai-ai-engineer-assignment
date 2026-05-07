@@ -1,0 +1,421 @@
+Metadata-Version: 2.4
+Name: valura-ai
+Version: 0.1.0
+Summary: Valura AI microservice spine: safety, classifier, routing, portfolio health, SSE
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi>=0.110.0
+Requires-Dist: uvicorn[standard]>=0.29.0
+Requires-Dist: sse-starlette>=2.0.0
+Requires-Dist: google-genai>=1.0.0
+Requires-Dist: pydantic>=2.6.0
+Requires-Dist: pydantic-settings>=2.2.0
+Requires-Dist: httpx>=0.27.0
+Requires-Dist: yfinance>=0.2.40
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0.0; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.23.0; extra == "dev"
+Requires-Dist: httpx>=0.27.0; extra == "dev"
+Requires-Dist: ruff>=0.4.0; extra == "dev"
+
+# Valura AI — microservice spine
+
+Team-lead assignment slice: **synchronous safety guard → single-call LLM intent classifier → router → specialist agent (portfolio health implemented; others stubbed) → SSE-only HTTP API**, with **session memory** and **structured portfolio health** output grounded in user holdings. Market returns are fetched via **yfinance** (no hardcoded prices in source).
+
+The intent classifier uses **Google Gemini** via the **`google-genai`** SDK (`from google import genai`) with **JSON output mode** — one `generate_content` call per turn when `GEMINI_API_KEY` is set. Allowed model ids are **allowlisted** in `Settings` (see `GEMINI_MODEL`).
+
+**Original brief note:** some grading rubrics specify **OpenAI** models (`gpt-4o-mini` / `gpt-4.1`) only. This repo intentionally trades that for **Gemini’s free-tier API** from [Google AI Studio](https://aistudio.google.com/) (cost section below). If your evaluator requires OpenAI verbatim, swap the classifier client back to Chat Completions while keeping the same service contract.
+
+**Defence video (required):** replace the placeholder after you record your walkthrough (max 10 minutes):  
+https://www.youtube.com/watch?v=REPLACE_ME
+
+---
+
+## TL;DR — architecture
+
+```text
+User  →  FastAPI (POST /v1/chat)
+     →  Safety guard (local; blocks harmful queries before any model)
+     →  Classifier — LLM JSON if API key set, else keyword rules
+     →  Router — minimal dispatch (agent id → handler)
+     →  Agent
+            ├─ Portfolio health (real: Python + yfinance, structured report)
+            └─ Other taxonomy agents (stub: “not implemented”, same SSE path)
+     →  SSE stream (meta → agent or error → done)
+```
+
+- **Single LLM responsibility:** interpret intent (plus entities and target agent). **Portfolio numbers and copy** are **not** LLM-generated.
+- **Fallback:** when there is **no** API key or the model call / JSON fails, **keyword rules** keep routing **deterministic** and the request **finishes** (CI-friendly, no crash).
+
+Implementation lives under **`src/valura/`**; gold tests under **`tests/`** and **`fixtures/`**.
+
+---
+
+## Assignment focus and where the LLM runs
+
+### What this submission optimizes for
+
+The brief asks for the **spine**, not the full multi-agent product. The emphasis here is:
+
+- **Safety** — local guard runs first; no model on the hot path for blocking.
+- **Correct routing contract** — one structured classification step, then dispatch.
+- **One real specialist** — **portfolio health** is deterministic Python + **yfinance** (no LLM), so numbers and narrative structure stay testable.
+- **Everything else stubbed** — same HTTP/SSE path, structured “not implemented” payload.
+- **CI without credentials** — tests run with **keyword** routing, not Gemini.
+
+Day-to-day and **`pytest`** often skip the remote model by design; the **shape** of the system (guard → classify → route → stream) is the main deliverable.
+
+### Where a “real” LLM is used (only one place)
+
+| Area | Uses Gemini? |
+|------|----------------|
+| Safety guard, session store, router, SSE pipeline, portfolio agent, stubs | **No** |
+| **Intent classifier** | **Yes**, when `GEMINI_API_KEY` is set — one **`generate_content`** call with JSON MIME type; prompt and taxonomy in the classifier package; validation/normalization in the service layer. |
+| **Fallback** (no key, bad JSON, API error) | **No** — keyword router returns a structured result so the pipeline always completes. |
+
+**Summary:** only **intent classification** is LLM-backed when configured. The portfolio report is **not** model-generated.
+
+### How to run **with** the real LLM classifier
+
+1. Create a **free** API key in [Google AI Studio](https://aistudio.google.com/) (Gemini API).
+2. In `.env` (or your shell), set:
+   - `GEMINI_API_KEY=...`
+   - `GEMINI_MODEL=gemini-2.0-flash` (default) or another **allowlisted** id from `src/valura/config.py`.
+3. Restart **`uvicorn`** so settings reload.
+4. Call **`POST /v1/chat`** again; the **`classified`** SSE event should show a normal model `intent` / `entities` (not `fallback_keyword`) when the call succeeds.
+
+On key errors, transport failures, or invalid JSON, the stack **falls back** to the same **deterministic keyword routing** as CI so the request still completes.
+
+---
+
+## Quickstart
+
+### Requirements
+
+- **Python 3.11+** (enforced by `pyproject.toml`). On macOS, `python3` may still be Apple’s **3.9**; use Homebrew’s interpreter to create the venv, for example:
+
+  ```bash
+  "$(brew --prefix python@3.11)/bin/python3.11" -m venv .venv
+  ```
+
+  If `python3.11` is already first on your `PATH`, you can use `python3.11 -m venv .venv` instead.
+
+### Install (once per clone)
+
+From the **project root** (this repo):
+
+```bash
+source .venv/bin/activate
+pip install -U pip
+pip install -e ".[dev]"
+cp .env.example .env
+# Optional: set GEMINI_API_KEY in .env for live LLM classification (see .env.example).
+```
+
+Use `python -m uvicorn` if the `uvicorn` command is not on your `PATH` after activating the venv.
+
+### Run the API — typical setup (**two terminals**)
+
+**Terminal A — start the server** (leave it running):
+
+```bash
+cd /path/to/llm_assign
+source .venv/bin/activate
+python -m uvicorn valura.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Use `0.0.0.0` instead of `127.0.0.1` if you need other machines on the network to reach the service.
+
+**Terminal B — send a request** (macOS **Terminal**, **iTerm**, or Cursor’s integrated terminal — **not** inside a Python file). Paste the whole block, including the `<<'JSON'` … `JSON` heredoc; press **Enter** after the final `JSON` line so the shell sends the body.
+
+The URL must match where the server listens (here: `http://127.0.0.1:8000/v1/chat`).
+
+```bash
+curl -N -H 'Content-Type: application/json' \
+  -d @- http://127.0.0.1:8000/v1/chat <<'JSON'
+{
+  "session_id": "demo-session",
+  "message": "How is my portfolio doing?",
+  "user": {
+    "user_id": "user_002_concentrated",
+    "kyc_verified": true,
+    "risk_profile": "moderate",
+    "primary_market": "US",
+    "base_currency": "USD",
+    "benchmark_hint": "^GSPC",
+    "holdings": [
+      {"ticker": "NVDA", "weight_pct": 72.0, "quantity": 500, "avg_cost": 220.0},
+      {"ticker": "CASH", "weight_pct": 28.0, "quantity": 1, "avg_cost": 1.0}
+    ]
+  }
+}
+JSON
+```
+
+- **`-N`** turns off curl’s download buffering so **Server-Sent Events** appear as they arrive.
+
+### Expected output (SSE)
+
+The response is **not** one JSON object: it is a **text stream** of lines in SSE form. You should see several blocks like:
+
+```text
+event: meta
+data: {"phase": "started", ...}
+
+event: meta
+data: {"phase": "safety", "blocked": false, ...}
+
+event: meta
+data: {"phase": "classified", "target_agent": "...", ...}
+
+event: agent
+data: {"kind": "portfolio_health" | "stub", "payload": { ... }}
+
+event: done
+data: {"ok": true}
+```
+
+**Successful run:** at least **`meta` (started)** → **`meta` (safety)** → **`meta` (classified)** → **`agent`** → **`done`** with `"ok": true`.
+
+**Safety block:** you get **`event: error`** with `"code": "SAFETY_GUARD"` (and no classifier call), then **`done`** with `"ok": false`.
+
+**Without `GEMINI_API_KEY`:** metadata may show `fallback_keyword` and heuristic entities (e.g. odd “tickers” from prose). Routing and portfolio output still run; add a key for LLM classification and cleaner entities.
+
+**With a key:** expect `intent` / `entities` / `safety_verdict` from the model (still one classification call per turn). Portfolio health **does not** call Gemini.
+
+Live **returns and benchmarks** in the `agent` payload come from **yfinance** when the portfolio agent runs, so numbers change with market data.
+
+### Tests
+
+You **do not** need `GEMINI_API_KEY` to run the suite: CI leaves it empty and uses the **keyword** classifier.
+
+```bash
+cd /path/to/llm_assign
+source .venv/bin/activate
+export GEMINI_API_KEY=""              # optional; ensures keyword path
+export GEMINI_MODEL=gemini-2.0-flash  # optional; must match allowlist if set
+pytest tests/ -v
+```
+
+Useful subsets:
+
+```bash
+pytest tests/test_keyword_intent_gold.py -v   # gold intent file, keyword path, no mock
+pytest tests/test_safety_guard.py -v
+pytest tests/test_sse_pipeline.py -v
+```
+
+**Where the brief is covered in `tests/`** (single source of truth — no duplicate scaffold files):
+
+| Brief area | Module |
+|------------|--------|
+| Safety gold + recall / pass-through / latency | `test_safety_guard.py` |
+| Intent routing + entity rules (service layer + `StaticClassifier`) | `test_intent_routing.py` |
+| Intent gold on **keyword** path (real client, no API key) | `test_keyword_intent_gold.py` |
+| Entity matcher unit tests | `test_entity_matcher.py`, `entity_matcher.py` |
+| Portfolio health + empty user | `test_portfolio_health.py` |
+| SSE / pipeline | `test_sse_pipeline.py` |
+| Conversations (mock classifier) | `test_conversations.py` |
+| Disallowed agent fallback | `test_classifier_failure_modes.py` |
+| Model env validation | `test_config_gemini_models.py` |
+
+Portfolio health tests use a **flat in-memory market provider** where needed, so **no market network** is required for CI.
+
+**Build note:** this repository does not use LinkedIn `mint`; validation is `pytest tests/ -v` (optional: `ruff check src tests`).
+
+---
+
+## Environment variables
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `GEMINI_API_KEY` | Live Gemini classifier | empty → keyword fallback |
+| `GEMINI_MODEL` | Allowlisted Gemini model id | `gemini-2.0-flash` |
+| `CLASSIFIER_MAX_TOKENS` | Cap classifier completion size / cost | `600` |
+| `PIPELINE_TIMEOUT_SECONDS` | Wall-clock guard around the streaming pipeline | `25` |
+
+Copy `.env.example` to `.env` locally. Never commit secrets.
+
+---
+
+## System design
+
+### Why this architecture exists
+
+This architecture **prioritizes correctness of routing and safety guarantees over breadth of features**, so the spine stays **stable and testable** as you add specialists. One classifier, one blocking gate, deterministic money logic where it matters, and explicit stubs everywhere else keep failures localized and make multi-agent extension a wiring problem—not a redesign.
+
+---
+
+This service is a **strict, low-latency pipeline** for the assignment **spine**: validate input, interpret intent once, route to a specialist, stream results. In the full Valura product narrative, that supports novices across **BUILD / MONITOR / GROW / PROTECT**; in *this* repo, the **portfolio** agent carries **MONITOR** and **PROTECT** (plus **BUILD** copy for empty portfolios). Other taxonomy agents are **stubs** so new handlers register beside the same dispatch layer without a rewrite.
+
+```mermaid
+flowchart LR
+  Client --> FastAPI
+  FastAPI --> Pipeline[SSE pipeline]
+  Pipeline --> Guard[Safety guard]
+  Guard -->|blocked| Err[SSE error + done]
+  Guard -->|ok| Clf[Intent classifier]
+  Clf --> Router
+  Router --> PH[Portfolio agent]
+  Router --> Stub[Stub agent]
+  PH --> Out[SSE agent + done]
+  Stub --> Out
+```
+
+| Component | Responsibility | Notes |
+|-----------|----------------|--------|
+| **FastAPI** | `POST /v1/chat`, body validation | Single public endpoint. |
+| **Safety guard** | Block harmful intent before any model call | Local regex; distinct message per category. |
+| **Session store** | Last *N* turns per `session_id` | In-memory; **last 12 turns** by default to cap prompt size, cost, and latency. |
+| **Classifier** | `intent`, `entities`, `target_agent`, `safety_verdict` | One Gemini **`generate_content`** when key set; else keyword rules. |
+| **Router** | `target_agent` → handler | **Minimal dispatch layer** today, with a **clear path to evolve into a registry-based router** as more agents ship. |
+| **Portfolio agent** | Structured report from **user** holdings + market returns | Deterministic Python + **yfinance**; no second LLM. |
+| **Streaming** | SSE only | `meta` / `agent` / `error` / `done` — no JSON body alternative. |
+
+### Request flow
+
+1. **HTTP** accepts `POST /v1/chat` with `session_id`, `message`, and embedded `user` context (portfolio, KYC flag, risk label, market/currency hints).
+2. **Safety guard** runs first (pure local regex/heuristics, \<10ms). If it blocks, the pipeline emits an SSE `error` with code `SAFETY_GUARD` and **never calls** the classifier.
+3. **Session store** (in-memory `dict`) supplies the **last 12 turns** (configurable via `SessionStore.history(..., max_turns=...)`) to the classifier for follow-ups—trimming long threads to control **tokens, cost, and latency**.
+4. **Intent classifier** — one **Gemini JSON** response when the key is set (`GEMINI_MODEL` allowlist); otherwise **keyword** routing. Failures fall back to keyword routing (no crash).
+5. **Router** — **`portfolio_health`** and **`portfolio_query`** (taxonomy ids) both run the **same** portfolio implementation; other ids get a structured **not implemented** stub (HTTP 200, SSE). *Semantics:* health = assessment / risk / performance style; query = positions / “what do I own” style (prompt taxonomy).
+6. **Portfolio agent** — deterministic code + **yfinance**. On failure, user gets a **degraded stub** message rather than a raw 500 (see *Failure modes*).
+7. **SSE** is the only response mode (`event` + JSON `data`). Successful runs end with `event: done`.
+
+### Trade-offs
+
+| Topic | What we chose | Why it helps | What we give up |
+|-------|----------------|--------------|-----------------|
+| **Session memory** | In-process store + **trimmed history** (last 12 turns) | Zero infra; bounded context controls **token spend and latency** | No durability across restarts; scale-out needs a shared store + stickiness |
+| **Safety** | Rule-based guard **before** the LLM | Deterministic blocking, no tokens spent on abuse | Possible **over-blocking** on edge phrasing; tuning is manual (see *Safety model*). |
+| **Intelligence** | **One** LLM call, classification only | Cost/latency predictable; portfolio math stays testable | Less flexible than LLM-authored answers for every agent |
+| **Fallback** | Keyword routing without LLM or on failure | Deterministic routing; CI without secrets; no crash | Fixture-tuned, not full NLU |
+| **Portfolio agent** | Python + yfinance, structured Pydantic output | Avoids hallucinated numbers; aligns with novice-safe copy | Depends on market data availability; more code than “LLM writes the report” |
+| **HTTP** | SSE-only streaming | Better perceived latency and chat UX | Clients must consume SSE; slightly more client work |
+| **Router shape** | Minimal **inline dispatch** today | Readable for a small agent set; same contract as “agent id → behaviour” | Evolve to a **registry** as agents multiply, without changing guard → classify → stream |
+
+Principles: **safety over raw capability**, **determinism where money is involved**, **degrade gracefully** (stub, keyword route, timeout SSE) rather than fail open.
+
+### Failure modes considered
+
+| Failure | Behaviour |
+|--------|------------|
+| **Invalid LLM JSON / schema / API error** | Fall back to **keyword** classification; request completes. |
+| **Hallucinated / disallowed `target_agent`** | Normalized to **`customer_support`** with low confidence; no second LLM call. |
+| **No API key** | Keyword routing only. |
+| **Empty portfolio** | BUILD-oriented observations; no error. |
+| **Unsafe user text** | Blocked by guard; classifier not invoked. |
+| **Portfolio agent throws** | SSE **stub** with degraded message. |
+| **Unimplemented agent** | Structured **not implemented** stub. |
+| **Timeout / uncaught error** | SSE **`PIPELINE_TIMEOUT`** / **`INTERNAL_ERROR`** + `done`. |
+
+---
+
+## Library choices (why)
+
+| Library | Role |
+|---------|------|
+| **FastAPI** | Typed HTTP layer, async-native, OpenAPI-friendly. |
+| **sse-starlette** | Correct SSE framing without reinventing the wire protocol. |
+| **Google Gen AI SDK (`google-genai`)** | Sync `client.models.generate_content` wrapped with **`asyncio.to_thread`** + `response_mime_type=application/json` for structured classification. |
+| **Pydantic / pydantic-settings** | Request/response contracts, env-driven settings, **hard validation** of allowed models. |
+| **yfinance** | Assignment-allowed live market data; keeps prices/returns out of source code. |
+| **httpx** | Async ASGI streaming tests. |
+| **pytest / pytest-asyncio** | Fixture-driven gold tests against `fixtures/test_queries/`. |
+
+---
+
+## Cost & performance targets (evaluated, not just stated)
+
+Official targets from the brief (written around OpenAI eval models — **this fork uses Gemini instead**):
+
+| Target | Value |
+|--------|--------|
+| Model used during development | *(brief)* **`gpt-4o-mini`** — here **`GEMINI_MODEL`** e.g. **`gemini-2.0-flash`** |
+| Model used during evaluation | *(brief)* **`gpt-4.1`** — map to an allowlisted **Pro**/preview id only if you need maximum reasoning |
+| p95 streaming first-token latency | **\< 2 s** |
+| p95 end-to-end response time | **\< 6 s** |
+| Cost per query | *(brief)* **\< $0.05** at gpt-4.1 list prices — **Gemini Flash is usually far cheaper** and often **$0** on the free tier (see below) |
+
+### Cost — **Gemini (AI Studio “free” API key)**
+
+- **Free tier:** Google provides a **no-cost** allowance for the Gemini API when you use a key from [Google AI Studio](https://aistudio.google.com/). Exact **requests per minute/day** and **tokens per minute** caps change over time and by region — always check the current **[Gemini API pricing](https://ai.google.dev/pricing)** and your **AI Studio** quota / usage page after you enable billing if needed.
+- **Within quota:** effective **$0** marginal cost per classification call for development and moderate demos.
+- **Beyond free limits:** you move to **paid** usage billed roughly **per million input/output tokens** (Flash is priced substantially below frontier chat models; see the same pricing page for live numbers).
+- **How to estimate $ per query:** temporarily log **`usage_metadata`** on the **`GenerateContentResponse`** in `GeminiClassifierClient` (or use **Google Cloud / AI Studio** usage reports), then:
+
+\[
+\text{cost\_usd} \approx
+\frac{\text{prompt\_tokens}}{10^6}\times \text{INPUT\_PER\_M} +
+\frac{\text{candidates\_tokens}}{10^6}\times \text{OUTPUT\_PER\_M}
+\]
+
+using the **model you selected** and the **current** rates on the pricing page. For a **short JSON** classification, total tokens are usually small, so **cost stays tiny** and often **zero** on the free tier.
+
+### Performance — **what to expect vs the brief’s p95 table**
+
+- **Same shape as before:** one remote call per user turn, **`CLASSIFIER_MAX_TOKENS`** cap, **last 12** session turns — so end-to-end behaviour is still **dominated by** that single round-trip plus **yfinance** when the portfolio agent runs.
+- **Latency:** **Gemini Flash** is positioned for **fast** responses; for **small JSON** outputs, first-token time is often **competitive with** small OpenAI chat models, but **network**, **rate limiting**, and **cold starts** still dominate — **measure**, don’t assume.
+- **Async note:** the official Python SDK call is **sync**; we offload with **`asyncio.to_thread`** so FastAPI stays responsive. Heavy concurrent load would warrant a **small thread pool** or the newer async-capable client if you outgrow this.
+
+### Default in this repo vs what you measure
+
+**Typical setup (no `GEMINI_API_KEY`, e.g. CI):** **keyword** routing only — **no** Gemini tokens and **no** remote latency on classification. **`curl`** timings reflect **guard + keyword + router + yfinance**, not the LLM.
+
+| Situation | What to set | What you can report |
+|-----------|-------------|---------------------|
+| **No API key** | *(pytest default)* | **$0**; **no** Gemini latency on classify |
+| **Dev + LLM** | `GEMINI_API_KEY` + e.g. **`GEMINI_MODEL=gemini-2.0-flash`** | p95 via **`curl`**; **$** from logged **`usage_metadata`** or AI Studio usage |
+| **Stricter reasoning** | Allowlisted **Pro** / larger model | Higher **latency** and **$/token**; still formula-based costing |
+
+### How to measure latency (p95) — **with Gemini enabled**
+
+1. Set **`GEMINI_API_KEY`** and **`GEMINI_MODEL`** (allowlisted).
+2. Run **`uvicorn`**, warm up (discard the first ~5 requests).
+3. Send **N ≥ 40** varied **`POST /v1/chat`** bodies with **`curl -N`**. Record **`time_starttransfer`** and **`time_total`**:
+
+   ```bash
+   curl -sS -N -o /dev/null -w '%{time_starttransfer}\t%{time_total}\n' \
+     -H 'Content-Type: application/json' -d @payload_01.json \
+     http://127.0.0.1:8000/v1/chat >> timings.tsv
+   ```
+
+4. Take the **95th percentile** of each column; compare to the brief’s **\< 2 s** / **\< 6 s** if you are reporting against that rubric.
+
+---
+
+## Safety model
+
+- **The safety guard is the only hard gate in the system.** If it blocks, the request ends there. **No downstream component** (classifier, router, agent, or streaming layer) **can override or undo** that decision.
+- **Guard** is the **only** blocking authority (distinct copy per category: insider trading, market manipulation, money laundering, guaranteed returns, reckless advice, sanctions evasion, fraud).
+- **Classifier `safety_verdict`** is **informational metadata only** (never re-blocks).
+
+**Educational tradeoff:** we bias toward allowing definitional / classroom phrasing when imperatives (“how do I”, “give me a plan”, “undetected”) are absent, but regex guards can still **over-block** borderline text. That is accepted per the brief; tuning would expand negative lookahead tables and add a tiny allowlist for curriculum phrases if false positives rise in eval.
+
+---
+
+## Entity matching (tests)
+
+Normalization and subset rules live in `tests/entity_matcher.py` (documented in the module docstring) and mirror `fixtures/README.md`.
+
+**Keyword gold path (CI):** `test_keyword_intent_gold.py` runs the real classifier client **without** an API key (keyword routing) against `fixtures/test_queries/intent_classification.json` — exact routing and entity subset — no client mock.
+
+---
+
+## Fixtures
+
+See `fixtures/README.md`. Gold files live under `fixtures/test_queries/`; sample users under `fixtures/users/`; multi-turn scenarios under `fixtures/conversations/`.
+
+---
+
+## Extending agents
+
+1. Add an agent module under **`src/valura/agents/`**.
+2. Wire the new **`target_agent`** id into the **router** (dispatch or registry).
+3. Extend the classifier **prompt taxonomy** so model outputs match **`intent_classification.json`** (**snake_case** ids).
+
+---
+
+## Incremental commits
+
+This submission is intended to be reviewed via `git log` (scaffold → safety → classifier/router → agent+HTTP → tests+README). If you imported an empty tree, `git init` and replay logical commits before submitting.
